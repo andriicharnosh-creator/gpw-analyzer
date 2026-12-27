@@ -10,6 +10,7 @@ from plotly.subplots import make_subplots
 import anthropic
 import time
 from datetime import datetime
+from stock_scoring import score_stock
 
 # ── Konfiguracja strony ─────────────────────────────────────
 st.set_page_config(
@@ -100,7 +101,7 @@ with st.sidebar:
                                 help="Klucz z console.anthropic.com")
 
     st.divider()
-    st.caption(f"🕐 Aktualizacja: {datetime.now().strftime('%H:%M:%S')}")
+    st.caption(f"🕐 Czas panelu: {datetime.now().strftime('%H:%M:%S')}")
 
 # ── Funkcje ──────────────────────────────────────────────────
 @st.cache_data(ttl=300)  # cache 5 minut
@@ -145,93 +146,6 @@ def compute_indicators(df: pd.DataFrame, rsi_period: int) -> pd.DataFrame:
 
     return df
 
-def score_stock(df: pd.DataFrame, rsi_oversold: int, rsi_overbought: int) -> dict:
-    last = df.iloc[-1]
-    score = 0
-    signals = []
-
-    rsi = last.get('RSI', 50)
-    macd_diff = last.get('MACD_diff', 0)
-    bb_pct = last.get('BB_pct', 0.5)
-    change_1d = last.get('Change_1d', 0)
-    change_5d = last.get('Change_5d', 0)
-
-    # RSI signals
-    if rsi < rsi_oversold:
-        score += 3
-        signals.append(f"🟢 RSI={rsi:.1f} — wyprzedanie (sygnał KUP)")
-    elif rsi > rsi_overbought:
-        score -= 3
-        signals.append(f"🔴 RSI={rsi:.1f} — wykupienie (sygnał SPRZEDAJ)")
-    elif rsi < 45:
-        score += 1
-        signals.append(f"🟡 RSI={rsi:.1f} — neutralny, lekko niedowartościowany")
-    else:
-        signals.append(f"⚪ RSI={rsi:.1f} — neutralny")
-
-    # MACD
-    if macd_diff > 0 and last.get('MACD', 0) < 0:
-        score += 2
-        signals.append("🟢 MACD crossover pozytywny")
-    elif macd_diff < 0 and last.get('MACD', 0) > 0:
-        score -= 2
-        signals.append("🔴 MACD crossover negatywny")
-    elif macd_diff > 0:
-        score += 1
-        signals.append("🟡 MACD — momentum wzrostowe")
-    else:
-        score -= 1
-        signals.append("🟡 MACD — momentum spadkowe")
-
-    # Bollinger
-    if bb_pct < 0.1:
-        score += 2
-        signals.append("🟢 Cena blisko dolnej Bollingera — potencjalne odbicie")
-    elif bb_pct > 0.9:
-        score -= 2
-        signals.append("🔴 Cena blisko górnej Bollingera — ryzyko korekty")
-
-    # Trend
-    if change_5d > 0 and change_1d > 0:
-        score += 1
-        signals.append(f"🟢 Trend wzrostowy: +{change_5d:.1f}% (5d)")
-    elif change_5d < -5:
-        score -= 1
-        signals.append(f"🔴 Trend spadkowy: {change_5d:.1f}% (5d)")
-
-    # Rekomendacja
-    if score >= 4:
-        recommendation = "MOCNY KUP"
-        color = "#00e676"
-    elif score >= 2:
-        recommendation = "KUP"
-        color = "#69f0ae"
-    elif score <= -4:
-        recommendation = "MOCNA SPRZEDAŻ"
-        color = "#ff5252"
-    elif score <= -2:
-        recommendation = "SPRZEDAJ"
-        color = "#ff8a80"
-    else:
-        recommendation = "TRZYMAJ"
-        color = "#ffeb3b"
-
-    return {
-        "score": score,
-        "recommendation": recommendation,
-        "color": color,
-        "signals": signals,
-        "rsi": rsi,
-        "macd_diff": macd_diff,
-        "bb_pct": bb_pct,
-        "change_1d": change_1d,
-        "change_5d": change_5d,
-        "change_22d": last.get('Change_22d', 0),
-        "price": last['Close'],
-        "bb_upper": last.get('BB_upper', 0),
-        "bb_lower": last.get('BB_lower', 0),
-    }
-
 def get_ai_recommendation(ticker: str, name: str, score_data: dict, api_key: str) -> str:
     if not api_key:
         return None
@@ -239,9 +153,9 @@ def get_ai_recommendation(ticker: str, name: str, score_data: dict, api_key: str
         client = anthropic.Anthropic(api_key=api_key)
         prompt = f"""Jesteś analitykiem giełdowym. Przeanalizuj spółkę {name} ({ticker}) na GPW.
 
-Dane techniczne:
+Dane techniczne (seria dzienna z datą {score_data['as_of']}; aktualność rynkowa niezweryfikowana):
 - Cena: {score_data['price']:.2f} PLN
-- RSI(14): {score_data['rsi']:.1f}
+- RSI (okno wybrane w panelu): {score_data['rsi']:.1f}
 - MACD diff: {score_data['macd_diff']:.4f}
 - Bollinger %B: {score_data['bb_pct']:.2f}
 - Zmiana 1d: {score_data['change_1d']:.1f}%
@@ -251,7 +165,7 @@ Dane techniczne:
 - Rekomendacja algorytmu: {score_data['recommendation']}
 - Sygnały: {', '.join(score_data['signals'])}
 
-Napisz krótką (3-4 zdania) analizę inwestycyjną po polsku. Bądź konkretny. Zacznij od oceny sytuacji, podaj co obserwujesz i co zalecasz. Zakończ jednym zdaniem o ryzyku."""
+Napisz krótką (3-4 zdania) analizę techniczną po polsku. Nie przedstawiaj danych jako LIVE. Opisz obserwację, ograniczenia i możliwe scenariusze, bez zleceń lub gwarancji; zakończ opisem ryzyka."""
 
         message = client.messages.create(
             model="claude-sonnet-4-6",
@@ -321,7 +235,7 @@ def plot_stock(df: pd.DataFrame, name: str, ticker: str) -> go.Figure:
 
 # ── Główna aplikacja ─────────────────────────────────────────
 st.title("📈 GPW + NewConnect Analyzer")
-st.caption(f"Dane w czasie rzeczywistym via Yahoo Finance · {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+st.caption("Dzienna seria Yahoo Finance · sygnały techniczne, nie zlecenia. Aktualność rynkowa niezweryfikowana; data ostatniej próbki w rankingu.")
 
 if not selected_names:
     st.warning("Wybierz co najmniej jedną spółkę z lewego panelu.")
@@ -332,6 +246,7 @@ selected_tickers = {name: available[name] for name in selected_names}
 # ── Pobieranie i analiza danych ───────────────────────────────
 with st.spinner("⏳ Pobieranie danych giełdowych..."):
     all_results = []
+    unavailable_results = []
     dfs = {}
 
     progress = st.progress(0)
@@ -340,15 +255,26 @@ with st.spinner("⏳ Pobieranie danych giełdowych..."):
         if df is not None and len(df) > 20:
             df = compute_indicators(df, rsi_period)
             score_data = score_stock(df, rsi_oversold, rsi_overbought)
-            score_data['name'] = name
-            score_data['ticker'] = ticker
-            all_results.append(score_data)
-            dfs[ticker] = (name, df)
+            if score_data['status'] != 'READY':
+                unavailable_results.append(f"{name} ({ticker}): brak poprawnych wskaźników: {', '.join(score_data['missing_fields'])}")
+            elif not isinstance(df.index, pd.DatetimeIndex) or pd.isna(df.index[-1]):
+                unavailable_results.append(f"{name} ({ticker}): brak daty ostatniej próbki")
+            else:
+                score_data['name'] = name
+                score_data['ticker'] = ticker
+                score_data['as_of'] = df.index[-1].date().isoformat()
+                all_results.append(score_data)
+                dfs[ticker] = (name, df)
+        else:
+            unavailable_results.append(f"{name} ({ticker}): brak wystarczających danych dziennych")
         progress.progress((i + 1) / len(selected_tickers))
     progress.empty()
 
+if unavailable_results:
+    st.warning("Pominięto w rankingu (HOLD): " + "; ".join(unavailable_results))
+
 if not all_results:
-    st.error("Nie udało się pobrać danych. Sprawdź połączenie internetowe.")
+    st.error("Brak wystarczających poprawnych wskaźników do rankingu.")
     st.stop()
 
 # ── Ranking ───────────────────────────────────────────────────
@@ -364,14 +290,14 @@ for i, row in df_rank.head(4).iterrows():
         st.metric(
             label=f"{row['recommendation']} | {row['name']}",
             value=f"{row['price']:.2f} PLN",
-            delta=f"{row['change_1d']:.1f}% dziś"
+            delta=f"{row['change_1d']:.1f}% 1D (ostatnia próbka)"
         )
 
 st.divider()
 
 # Tabela rankingowa
-df_display = df_rank[['name','ticker','price','rsi','change_1d','change_5d','change_22d','score','recommendation']].copy()
-df_display.columns = ['Spółka', 'Ticker', 'Cena PLN', 'RSI', '1D %', '5D %', '22D %', 'Score', 'Rekomendacja']
+df_display = df_rank[['name','ticker','as_of','price','rsi','change_1d','change_5d','change_22d','score','recommendation']].copy()
+df_display.columns = ['Spółka', 'Ticker', 'Data próbki', 'Cena PLN', 'RSI', '1D %', '5D %', '22D %', 'Score', 'Rekomendacja']
 
 def color_rec(val):
     if 'KUP' in str(val): return 'background-color: #1b5e20; color: #69f0ae'

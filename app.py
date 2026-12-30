@@ -10,7 +10,8 @@ from plotly.subplots import make_subplots
 import anthropic
 import time
 from datetime import datetime
-from stock_scoring import score_stock
+from zoneinfo import ZoneInfo
+from stock_scoring import score_stock, validate_daily_history
 
 # ── Konfiguracja strony ─────────────────────────────────────
 st.set_page_config(
@@ -111,7 +112,7 @@ def fetch_stock_data(ticker: str, period: str) -> pd.DataFrame:
         if df.empty:
             return None
         df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-        return df.dropna()
+        return df
     except Exception:
         return None
 
@@ -153,7 +154,7 @@ def get_ai_recommendation(ticker: str, name: str, score_data: dict, api_key: str
         client = anthropic.Anthropic(api_key=api_key)
         prompt = f"""Jesteś analitykiem giełdowym. Przeanalizuj spółkę {name} ({ticker}) na GPW.
 
-Dane techniczne (seria dzienna z datą {score_data['as_of']}; aktualność rynkowa niezweryfikowana):
+Dane techniczne (seria dzienna z datą {score_data['as_of']}; data oceny {score_data['evaluation_date']}; aktualność i zamknięcie sesji niezweryfikowane):
 - Cena: {score_data['price']:.2f} PLN
 - RSI (okno wybrane w panelu): {score_data['rsi']:.1f}
 - MACD diff: {score_data['macd_diff']:.4f}
@@ -235,7 +236,7 @@ def plot_stock(df: pd.DataFrame, name: str, ticker: str) -> go.Figure:
 
 # ── Główna aplikacja ─────────────────────────────────────────
 st.title("📈 GPW + NewConnect Analyzer")
-st.caption("Dzienna seria Yahoo Finance · sygnały techniczne, nie zlecenia. Aktualność rynkowa niezweryfikowana; data ostatniej próbki w rankingu.")
+st.caption("Dzienna seria Yahoo Finance · sygnały historyczne, nie zlecenia. Aktualność i zamknięcie sesji niezweryfikowane; seria z próbą z bieżącej daty (Europe/Warsaw) nie jest punktowana bez wiarygodnych metadanych sesji.")
 
 if not selected_names:
     st.warning("Wybierz co najmniej jedną spółkę z lewego panelu.")
@@ -249,22 +250,28 @@ with st.spinner("⏳ Pobieranie danych giełdowych..."):
     unavailable_results = []
     dfs = {}
 
+    evaluation_date = datetime.now(ZoneInfo('Europe/Warsaw')).date()
     progress = st.progress(0)
     for i, (name, ticker) in enumerate(selected_tickers.items()):
         df = fetch_stock_data(ticker, period)
         if df is not None and len(df) > 20:
-            df = compute_indicators(df, rsi_period)
-            score_data = score_stock(df, rsi_oversold, rsi_overbought)
-            if score_data['status'] != 'READY':
-                unavailable_results.append(f"{name} ({ticker}): brak poprawnych wskaźników: {', '.join(score_data['missing_fields'])}")
-            elif not isinstance(df.index, pd.DatetimeIndex) or pd.isna(df.index[-1]):
-                unavailable_results.append(f"{name} ({ticker}): brak daty ostatniej próbki")
+            history = validate_daily_history(df, evaluation_date)
+            if history['status'] != 'READY':
+                unavailable_results.append(f"{name} ({ticker}): {history['reason']}")
+            elif df.isna().any().any():
+                # Do not silently drop an incomplete or invalid source row before qualification.
+                unavailable_results.append(f"{name} ({ticker}): INCOMPLETE_SOURCE_ROWS")
             else:
-                score_data['name'] = name
-                score_data['ticker'] = ticker
-                score_data['as_of'] = df.index[-1].date().isoformat()
-                all_results.append(score_data)
-                dfs[ticker] = (name, df)
+                df = compute_indicators(df, rsi_period)
+                score_data = score_stock(df, rsi_oversold, rsi_overbought, as_of_date=evaluation_date)
+                if score_data['status'] != 'READY':
+                    fields = ', '.join(score_data.get('missing_fields', []))
+                    unavailable_results.append(f"{name} ({ticker}): {score_data['reason']} {fields}".strip())
+                else:
+                    score_data['name'] = name
+                    score_data['ticker'] = ticker
+                    all_results.append(score_data)
+                    dfs[ticker] = (name, df)
         else:
             unavailable_results.append(f"{name} ({ticker}): brak wystarczających danych dziennych")
         progress.progress((i + 1) / len(selected_tickers))

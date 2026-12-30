@@ -1,4 +1,5 @@
 import math
+from datetime import date, datetime, time
 from numbers import Real
 
 REQUIRED_FIELDS = ("Close", "RSI", "MACD", "MACD_diff", "BB_pct", "BB_upper", "BB_lower", "Change_1d", "Change_5d", "Change_22d")
@@ -6,11 +7,57 @@ REQUIRED_FIELDS = ("Close", "RSI", "MACD", "MACD_diff", "BB_pct", "BB_upper", "B
 def finite_number(value):
     return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
 
-def score_stock(df, rsi_oversold: int, rsi_overbought: int) -> dict:
+def validate_daily_history(df, as_of_date) -> dict:
+    """Validate vendor daily labels; no exchange calendar or freshness proof."""
+    def hold(reason):
+        return {"status": "HOLD", "reason": reason}
+    if type(as_of_date) is not date:
+        return hold("AS_OF_DATE_REQUIRED")
+    try:
+        index = list(df.index)
+    except (AttributeError, TypeError):
+        return hold("INVALID_DAILY_HISTORY_DATE")
+    if not index:
+        return hold("HISTORY_EMPTY")
+    dates = []
+    for stamp in index:
+        try:
+            if isinstance(stamp, datetime):
+                if stamp != stamp or stamp.time() != time(0) or getattr(stamp, 'nanosecond', 0) != 0:
+                    return hold("INVALID_DAILY_HISTORY_DATE")
+                day = stamp.date()
+            elif type(stamp) is date:
+                day = stamp
+            else:
+                return hold("INVALID_DAILY_HISTORY_DATE")
+        except (ValueError, TypeError, OverflowError):
+            return hold("INVALID_DAILY_HISTORY_DATE")
+        if type(day) is not date:
+            return hold("INVALID_DAILY_HISTORY_DATE")
+        dates.append(day)
+    if any(b <= a for a, b in zip(dates, dates[1:])):
+        return hold("HISTORY_DATES_NOT_STRICTLY_INCREASING")
+    if dates[-1] > as_of_date:
+        return hold("FUTURE_HISTORY_DATE")
+    # Same-day bars may still be forming. No venue-close calendar is inferred.
+    if dates[-1] == as_of_date:
+        return hold("CURRENT_SESSION_COMPLETION_UNVERIFIED")
+    return {"status": "READY", "as_of": dates[-1].isoformat(),
+            "evaluation_date": as_of_date.isoformat(),
+            "freshness_status": "UNVERIFIED", "session_completion_status": "UNVERIFIED"}
+
+def score_stock(df, rsi_oversold: int, rsi_overbought: int, *, as_of_date=None) -> dict:
+    history = validate_daily_history(df, as_of_date)
+    if history["status"] != "READY":
+        return history
     last = df.iloc[-1]
     missing = [field for field in REQUIRED_FIELDS if not finite_number(last.get(field))]
     if "Close" not in missing and last["Close"] <= 0:
         missing.append("Close")
+    if "RSI" not in missing and not 0 <= last["RSI"] <= 100:
+        missing.append("RSI")
+    if not {"BB_upper", "BB_lower"}.intersection(missing) and last["BB_upper"] <= last["BB_lower"]:
+        missing.extend(("BB_upper", "BB_lower"))
     if missing:
         return {"status": "HOLD", "reason": "INDICATORS_UNAVAILABLE", "missing_fields": missing}
     score = 0
@@ -85,7 +132,7 @@ def score_stock(df, rsi_oversold: int, rsi_overbought: int) -> dict:
         color = "#ffeb3b"
 
     return {
-        "status": "READY",
+        **history,
         "score": score,
         "recommendation": recommendation,
         "color": color,

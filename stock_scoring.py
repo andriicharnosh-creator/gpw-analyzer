@@ -46,6 +46,62 @@ def validate_daily_history(df, as_of_date) -> dict:
             "evaluation_date": as_of_date.isoformat(),
             "freshness_status": "UNVERIFIED", "session_completion_status": "UNVERIFIED"}
 
+REQUIRED_OHLCV = ("Open", "High", "Low", "Close", "Volume")
+
+def validate_daily_ohlcv(df, as_of_date) -> dict:
+    history = validate_daily_history(df, as_of_date)
+    if history["status"] != "READY":
+        return history
+    try:
+        columns = list(df.columns)
+        if len(columns) != len(set(columns)):
+            return {"status": "HOLD", "reason": "OHLCV_DUPLICATE_COLUMNS"}
+    except (AttributeError, TypeError, ValueError):
+        return {"status": "HOLD", "reason": "OHLCV_SCHEMA_INVALID"}
+    missing = [field for field in REQUIRED_OHLCV if field not in columns]
+    if missing:
+        return {"status": "HOLD", "reason": "OHLCV_REQUIRED_COLUMNS_MISSING", "missing_fields": missing}
+    values = {}
+    invalid = []
+    try:
+        expected = len(df.index)
+        for field in REQUIRED_OHLCV:
+            column = list(df[field])
+            values[field] = column
+            if len(column) != expected or any(
+                not finite_number(v) or (v < 0 if field == "Volume" else v <= 0)
+                for v in column
+            ):
+                invalid.append(field)
+    except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
+        return {"status": "HOLD", "reason": "OHLCV_SCHEMA_INVALID"}
+    if invalid:
+        return {"status": "HOLD", "reason": "OHLCV_VALUES_INVALID", "missing_fields": invalid}
+    # Basic range consistency, not a venue/session or market microstructure rule.
+    for op, hi, lo, cl in zip(values["Open"], values["High"], values["Low"], values["Close"]):
+        if hi < max(op, lo, cl) or lo > min(op, hi, cl):
+            return {"status": "HOLD", "reason": "OHLCV_BOUNDS_INVALID"}
+    return history
+
+def qualify_and_score_daily_history(df, rsi_oversold, rsi_overbought, *, as_of_date, compute_indicators):
+    """Run one ticker safely; do not score before raw schema qualification."""
+    history = validate_daily_ohlcv(df, as_of_date)
+    if history["status"] != "READY":
+        return history, None
+    try:
+        scored_df = compute_indicators(df)
+    except Exception:
+        return {"status": "HOLD", "reason": "INDICATOR_COMPUTATION_FAILED"}, None
+    try:
+        score = score_stock(scored_df, rsi_oversold, rsi_overbought, as_of_date=as_of_date)
+        if score["status"] != "READY":
+            return score, None
+        if list(scored_df.index) != list(df.index):
+            return {"status": "HOLD", "reason": "INDICATOR_HISTORY_CHANGED"}, None
+    except Exception:
+        return {"status": "HOLD", "reason": "SCORING_FAILED"}, None
+    return score, scored_df
+
 def score_stock(df, rsi_oversold: int, rsi_overbought: int, *, as_of_date=None) -> dict:
     history = validate_daily_history(df, as_of_date)
     if history["status"] != "READY":

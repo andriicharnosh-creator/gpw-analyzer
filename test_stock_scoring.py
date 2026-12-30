@@ -1,6 +1,6 @@
 import unittest
 from datetime import date, datetime, timezone
-from stock_scoring import score_stock, validate_daily_history
+from stock_scoring import score_stock, validate_daily_history, validate_daily_ohlcv, qualify_and_score_daily_history
 
 class Frame:
     def __init__(self,row,index=None):
@@ -105,5 +105,69 @@ class TestInputQualification(unittest.TestCase):
     def test_qualification_available_before_indicator_computation(self):
         r=validate_daily_history(Frame(VALID,[date(2026,1,5),date(2026,1,2)]),date(2026,1,6))
         self.assert_hold(r,"HISTORY_DATES_NOT_STRICTLY_INCREASING")
+
+class RawFrame(Frame):
+    def __init__(self, data, columns=None):
+        super().__init__(VALID,[date(2026,1,2),date(2026,1,5)])
+        self.data=data
+        self.columns=list(data) if columns is None else columns
+    def __getitem__(self,key):
+        return self.data[key]
+
+RAW={"Open":[99.0,100.0],"High":[101.0,102.0],"Low":[98.0,99.0],
+     "Close":[100.0,101.0],"Volume":[0,15]}
+
+class TestRawInputQualification(unittest.TestCase):
+    def check_hold(self,result,reason):
+        self.assertEqual(result["status"],"HOLD")
+        self.assertEqual(result["reason"],reason)
+        self.assertNotIn("score",result)
+        self.assertNotIn("recommendation",result)
+
+    def test_missing_close_or_duplicate_columns_hold_before_indicators(self):
+        for frame,reason in [
+            (RawFrame({k:v for k,v in RAW.items() if k!="Close"}),"OHLCV_REQUIRED_COLUMNS_MISSING"),
+            (RawFrame(RAW,[*RAW,"Close"]),"OHLCV_DUPLICATE_COLUMNS"),
+        ]:
+            with self.subTest(reason=reason):
+                calls=[]
+                r,output=qualify_and_score_daily_history(frame,30,70,as_of_date=date(2026,1,6),
+                    compute_indicators=lambda x:calls.append(x))
+                self.check_hold(r,reason)
+                self.assertIsNone(output)
+                self.assertEqual(calls,[])
+
+    def test_nonfinite_or_invalid_prices_and_volume_hold(self):
+        for field,bad in [("Close",float("inf")),("Close",float("nan")),("Close","100"),
+                          ("Open",0),("High",-1),("Low",True),("Volume",-1),("Volume",float("inf"))]:
+            with self.subTest(field=field,bad=bad):
+                data={**RAW,field:[bad,RAW[field][1]]}
+                r=validate_daily_ohlcv(RawFrame(data),date(2026,1,6))
+                self.check_hold(r,"OHLCV_VALUES_INVALID")
+                self.assertIn(field,r["missing_fields"])
+
+    def test_invalid_ohlc_bounds_hold_and_zero_volume_is_valid(self):
+        r=validate_daily_ohlcv(RawFrame({**RAW,"High":[97.0,102.0]}),date(2026,1,6))
+        self.check_hold(r,"OHLCV_BOUNDS_INVALID")
+        self.assertEqual(validate_daily_ohlcv(RawFrame(RAW),date(2026,1,6))["status"],"READY")
+
+    def test_indicator_exception_is_bounded_and_other_ticker_can_continue(self):
+        def broken(_):
+            raise KeyError("untrusted implementation detail")
+        first,output=qualify_and_score_daily_history(RawFrame(RAW),30,70,as_of_date=date(2026,1,6),
+                                                     compute_indicators=broken)
+        self.check_hold(first,"INDICATOR_COMPUTATION_FAILED")
+        self.assertIsNone(output)
+        self.assertNotIn("untrusted",str(first))
+        good,output=qualify_and_score_daily_history(RawFrame(RAW),30,70,as_of_date=date(2026,1,6),
+            compute_indicators=lambda _:Frame(VALID,[date(2026,1,2),date(2026,1,5)]))
+        self.assertEqual(good["score"],8)
+        self.assertIsNotNone(output)
+
+    def test_invalid_post_computation_frame_cannot_score(self):
+        r,output=qualify_and_score_daily_history(RawFrame(RAW),30,70,as_of_date=date(2026,1,6),
+                                                compute_indicators=lambda _:None)
+        self.check_hold(r,"INVALID_DAILY_HISTORY_DATE")
+        self.assertIsNone(output)
 
 if __name__=='__main__': unittest.main()

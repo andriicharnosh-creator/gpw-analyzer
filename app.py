@@ -11,7 +11,7 @@ import anthropic
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from stock_scoring import score_stock, validate_daily_history
+from stock_scoring import qualify_and_score_daily_history
 
 # ── Konfiguracja strony ─────────────────────────────────────
 st.set_page_config(
@@ -254,24 +254,18 @@ with st.spinner("⏳ Pobieranie danych giełdowych..."):
     progress = st.progress(0)
     for i, (name, ticker) in enumerate(selected_tickers.items()):
         df = fetch_stock_data(ticker, period)
-        if df is not None and len(df) > 20:
-            history = validate_daily_history(df, evaluation_date)
-            if history['status'] != 'READY':
-                unavailable_results.append(f"{name} ({ticker}): {history['reason']}")
-            elif df.isna().any().any():
-                # Do not silently drop an incomplete or invalid source row before qualification.
-                unavailable_results.append(f"{name} ({ticker}): INCOMPLETE_SOURCE_ROWS")
+        if isinstance(df, pd.DataFrame) and len(df) > 20:
+            score_data, scored_df = qualify_and_score_daily_history(
+                df, rsi_oversold, rsi_overbought, as_of_date=evaluation_date,
+                compute_indicators=lambda frame: compute_indicators(frame, rsi_period))
+            if score_data['status'] != 'READY':
+                fields = ', '.join(score_data.get('missing_fields', []))
+                unavailable_results.append(f"{name} ({ticker}): {score_data['reason']} {fields}".strip())
             else:
-                df = compute_indicators(df, rsi_period)
-                score_data = score_stock(df, rsi_oversold, rsi_overbought, as_of_date=evaluation_date)
-                if score_data['status'] != 'READY':
-                    fields = ', '.join(score_data.get('missing_fields', []))
-                    unavailable_results.append(f"{name} ({ticker}): {score_data['reason']} {fields}".strip())
-                else:
-                    score_data['name'] = name
-                    score_data['ticker'] = ticker
-                    all_results.append(score_data)
-                    dfs[ticker] = (name, df)
+                score_data['name'] = name
+                score_data['ticker'] = ticker
+                all_results.append(score_data)
+                dfs[ticker] = (name, scored_df)
         else:
             unavailable_results.append(f"{name} ({ticker}): brak wystarczających danych dziennych")
         progress.progress((i + 1) / len(selected_tickers))
